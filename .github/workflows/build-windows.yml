@@ -57,6 +57,6 @@ jobs:
       - name: 上传 Windows 构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: scene-cutter-windows-3.4.1
+          name: scene-cutter-windows-3.4.2
           path: windows/dist/镜头切片_Windows.zip
           if-no-files-found: error

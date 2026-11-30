@@ -24,19 +24,12 @@ class EngineTests(unittest.TestCase):
         if shutil.which('ffmpeg') is None or shutil.which('ffprobe') is None:
             raise unittest.SkipTest('FFmpeg and FFprobe are required')
         cls.temp = tempfile.TemporaryDirectory(prefix='scenecutter_test_')
-        cls.root = Path(cls.temp.name)
+        cls.root = Path(cls.temp.name).resolve()
         cls.video = cls.root / 'test_shots.mp4'
         frames = []
         for k in range(48):
-            a = np.full((90, 160, 3), 65, dtype=np.uint8)
-            if k < 12:
-                a[:, :80] = 91
-            elif k < 24:
-                a[:, 80:] = 91
-            elif k < 36:
-                a[:, :80] = 97
-            else:
-                a[30:60, 30:100] = 120
+            value = 35 if k < 12 else 145 if k < 24 else 235 if k < 36 else 90
+            a = np.full((90, 160, 3), value, dtype=np.uint8)
             if k == 18:
                 a[:] = 255  # one-frame flash should NOT create a shot
             frames.append(a)
@@ -78,6 +71,24 @@ class EngineTests(unittest.TestCase):
         self.assertIn(8, [round(x.cut_seconds * 10) for x in result.shots])
         self.assertIn(10, [round(x.cut_seconds * 10) for x in result.shots])
 
+    def test_vfr_cut_marker_uses_actual_pts(self):
+        frames = np.zeros((30, 90, 160, 3), dtype=np.uint8)
+        frames[10:] = 235
+        raw = self.root / 'vfr.rgb'
+        raw.write_bytes(frames.tobytes())
+        video = self.root / 'vfr.mp4'
+        subprocess.run([
+            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+            '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', '160x90',
+            '-framerate', '30', '-i', str(raw), '-vf',
+            r'setpts=if(lt(N\,10)\,N*3\,30+(N-10)*1.5)',
+            '-fps_mode', 'vfr', '-c:v', 'libx264', '-crf', '0',
+            '-pix_fmt', 'yuv444p', str(video),
+        ], check=True)
+        result = extract_scenes(video, .75)
+        self.assertEqual(len(result.shots), 2)
+        self.assertAlmostEqual(result.shots[1].cut_seconds, 1.0, delta=.03)
+
     def test_03_output_folder_and_not_overwritten(self):
         a = extract_scenes(self.video, .75)
         b = extract_scenes(self.video, .75)
@@ -93,6 +104,12 @@ class EngineTests(unittest.TestCase):
         loaded = load_result(self.video, result.output_dir)
         self.assertIsNotNone(loaded)
         self.assertTrue(any(s.origin == 'manual' for s in loaded.shots))
+
+    def test_manual_capture_at_end_uses_last_frame_time(self):
+        result = extract_scenes(self.video)
+        shot = capture_manual_frame(result, 4.0)
+        self.assertTrue(shot.path.is_file())
+        self.assertAlmostEqual(shot.seconds, 47 / 12, places=4)
 
     def test_05_exclude_and_restore_persists(self):
         result = extract_scenes(self.video, .75)
@@ -125,6 +142,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn(self.video, results)
         self.assertEqual(pending_jobs(files, statuses), [])
         self.assertEqual(settings['sensitivity'], 81)
+        self.assertEqual(settings['change_coverage_threshold'], 35)
 
     def test_08_changed_video_requeued(self):
         result = extract_scenes(self.video, .75)
@@ -214,3 +232,23 @@ class ExistingDuplicateTests(unittest.TestCase):
             self.assertTrue((folder / '.excluded' / 'image1.jpg').exists())
             self.assertIsNotNone(restore_last_excluded(result))
             self.assertEqual(len(result.shots), 3)
+
+
+class PixelCoverageTests(unittest.TestCase):
+    def test_threshold_counts_pixels_with_large_rgb_change(self):
+        from scene_engine import FrameMetric, PIXEL_CHANGE_DELTA, _compute_metrics
+
+        before = np.zeros((20, 20, 3), dtype=np.uint8)
+        after = before.copy()
+        after[:, :8, :] = PIXEL_CHANGE_DELTA
+        _, gray, hist, edge = _compute_metrics(before, None, None, None, None)
+        metric, _, _, _ = _compute_metrics(after, before, gray, hist, edge)
+        self.assertAlmostEqual(metric.change_coverage, 0.4)
+
+        signature = np.zeros((14, 8, 3), dtype=np.uint8)
+        metrics = [
+            FrameMetric(0, 0, 0, 0, 0, signature, 0),
+            FrameMetric(0, 0, 0, 0, 0, signature, 0.4),
+        ]
+        self.assertEqual(detect_boundaries(metrics, 0.35, [0.0, 1.0]), [0, 1])
+        self.assertEqual(detect_boundaries(metrics, 0.41, [0.0, 1.0]), [0])

@@ -1,4 +1,4 @@
-# 镜头切片 3.4.1 · Windows 安装（Windows PowerShell 5.1 / PowerShell 7）
+# 镜头切片 3.4.2 · Windows 安装（Windows PowerShell 5.1 / PowerShell 7）
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 function Find-Python {

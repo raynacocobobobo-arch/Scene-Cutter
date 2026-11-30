@@ -5,7 +5,7 @@ macOS 与 Windows 版本均使用 Python、PySide6 和 FFmpeg 在本机提取原
 | 平台 | 版本定位 | 源码与安装说明 | 构建产物 |
 |---|---|---|---|
 | macOS | **3.4.2**（变化像素占比门槛） | [mac/](mac/) · [Mac 使用说明](mac/README.md) | `镜头切片.app` |
-| Windows 10/11 x64 | **3.4.1 移植版，待本地 Agent 实机验收** | [windows/](windows/) · [Windows 使用说明](windows/README.md) | `镜头切片.exe`（目录版） |
+| Windows 10/11 x64 | **3.4.2 移植版（变化像素占比门槛），待本地 Agent 实机验收** | [windows/](windows/) · [Windows 使用说明](windows/README.md) | `镜头切片.exe`（目录版） |
 
 ## macOS
 

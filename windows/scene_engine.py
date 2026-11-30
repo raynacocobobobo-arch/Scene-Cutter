@@ -48,7 +48,7 @@ class ExtractionResult:
     output_dir: Path
     shots: list[Shot]
     removed: list[dict] = field(default_factory=list)
-    sensitivity: float = 0.75
+    change_coverage_threshold: float = 0.35
     source_fingerprint: dict | None = None
 
 
@@ -246,9 +246,9 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
 
 def save_manifest(result: ExtractionResult) -> None:
     data = {
-        'format_version': 3,
+        'format_version': 4,
         'video': str(result.video),
-        'sensitivity': result.sensitivity,
+        'change_coverage_threshold': result.change_coverage_threshold,
         'source_fingerprint': result.source_fingerprint,
         'shots': [
             {'seconds': s.seconds, 'filename': s.path.name,
@@ -283,7 +283,8 @@ def load_result(video: str | Path, output_dir: str | Path) -> ExtractionResult |
         shots.sort(key=lambda shot: (shot.seconds, shot.path.name))
         removed = list(data.get('removed', []))
         return ExtractionResult(video, folder, shots, removed,
-                                float(data.get('sensitivity', 0.75)),
+                                float(data.get('change_coverage_threshold',
+                                               data.get('sensitivity', 0.75))),
                                 data.get('source_fingerprint'))
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
@@ -308,13 +309,15 @@ class SessionStore:
             return raw
         except (OSError, ValueError, json.JSONDecodeError):
             return {'files': [], 'output_root': None, 'sensitivity': 75,
+                    'change_coverage_threshold': 35,
                     'auto_clear_completed': True, 'history': []}
 
     def save(self, files: list[Path], states: dict[Path, str],
              results: dict[Path, ExtractionResult], output_root: Path | None,
              sensitivity: int, *, auto_clear_completed: bool = True,
              history: dict[Path, ExtractionResult] | None = None,
-             history_order: list[Path] | None = None) -> None:
+             history_order: list[Path] | None = None,
+             change_coverage_threshold: int = 35) -> None:
         records = []
         for p in files:
             if not p.exists():
@@ -340,14 +343,26 @@ class SessionStore:
             {'video': str(p), 'output_dir': str(archive[p].output_dir)}
             for p in ordered if p in archive and archive[p].output_dir.is_dir()
         ]
+        # Keep offline queue entries and history when their files are moved or unmounted.
+        saved = self.load()
+        listed = {entry['path'] for entry in records}
+        for entry in saved.get('files', []):
+            path = entry.get('path') if isinstance(entry, dict) else None
+            if path and path not in listed and not Path(path).is_file():
+                records.append(entry)
+        indexed = {entry['video'] for entry in history_records}
+        for entry in saved.get('history', []):
+            if isinstance(entry, dict) and entry.get('video') and entry['video'] not in indexed:
+                history_records.insert(0, entry)
         _write_json_atomic(self.path, {
-            'format_version': 4,
+            'format_version': 5,
             'files': records,
             'history': history_records,
             'output_root': str(output_root) if output_root else None,
             'output_mode': 'custom',
             'auto_clear_completed': bool(auto_clear_completed),
             'sensitivity': sensitivity,
+            'change_coverage_threshold': change_coverage_threshold,
         })
 
     @staticmethod
@@ -421,6 +436,11 @@ class FrameMetric:
     sharpness: float
     brightness: float
     signature: np.ndarray  # 14 x 8 x 3, enough for short flash verification
+    change_coverage: float = 0.0
+
+
+PIXEL_CHANGE_DELTA = 64
+MIN_CUT_SEPARATION_SECONDS = 0.15
 
 
 def _compute_metrics(frame: np.ndarray, previous: np.ndarray | None,
@@ -438,8 +458,13 @@ def _compute_metrics(frame: np.ndarray, previous: np.ndarray | None,
     edge[1:, :] += dy
     hist = np.bincount(np.clip((gray / 16).astype(np.int32), 0, 15).ravel(), minlength=16).astype(np.float32)
     hist /= max(float(hist.sum()), 1.0)
-    rgb = (float(np.abs(frame.astype(np.int16) - previous.astype(np.int16)).mean()) / 255
-           if previous is not None else 0.0)
+    change_coverage = 0.0
+    if previous is not None:
+        pixel_delta = np.abs(frame.astype(np.int16) - previous.astype(np.int16))
+        rgb = float(pixel_delta.mean()) / 255
+        change_coverage = float((pixel_delta.max(axis=2) >= PIXEL_CHANGE_DELTA).mean())
+    else:
+        rgb = 0.0
     structure = (float(np.abs(edge - prev_edge).mean()) / 255
                  if prev_edge is not None else 0.0)
     histogram = (float(np.abs(hist - previous_hist).sum()) / 2
@@ -447,7 +472,8 @@ def _compute_metrics(frame: np.ndarray, previous: np.ndarray | None,
     sharpness = float((dx * dx).mean() + (dy * dy).mean()) / (255 * 255)
     brightness = float(gray.mean()) / 255
     signature = frame[::9, ::16, :].copy()
-    return FrameMetric(rgb, structure, histogram, sharpness, brightness, signature), gray, hist, edge
+    return (FrameMetric(rgb, structure, histogram, sharpness, brightness,
+                        signature, change_coverage), gray, hist, edge)
 
 
 def _stop_process(proc: subprocess.Popen) -> None:
@@ -479,13 +505,15 @@ def _log_tail(file: Path) -> str:
 
 
 def scan_frames(video: Path, ffmpeg: str, log: Path, total: int | None,
-                on_progress: Progress, cancel: threading.Event | None) -> list[FrameMetric]:
+                on_progress: Progress, cancel: threading.Event | None
+                ) -> tuple[list[FrameMetric], list[float]]:
     cmd = [
-        ffmpeg, '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error',
+        ffmpeg, '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info',
         '-i', str(video), '-map', '0:v:0', '-an', '-sn', '-dn',
-        '-vf', (f'scale={SCAN_WIDTH}:{SCAN_HEIGHT}:force_original_aspect_ratio=decrease:'
+        '-vf', ('setpts=PTS-STARTPTS,'
+                f'scale={SCAN_WIDTH}:{SCAN_HEIGHT}:force_original_aspect_ratio=decrease:'
                 'flags=fast_bilinear,'
-                f'pad={SCAN_WIDTH}:{SCAN_HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=rgb24'),
+                f'pad={SCAN_WIDTH}:{SCAN_HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=rgb24,showinfo'),
         '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
     ]
     metrics: list[FrameMetric] = []
@@ -522,9 +550,20 @@ def scan_frames(video: Path, ffmpeg: str, log: Path, total: int | None,
                 raise RuntimeError(f'视频分析失败（FFmpeg {status}）\n{_log_tail(log)}')
             if not metrics:
                 raise RuntimeError('视频没有可解码的画面')
+            frame_times = []
+            with log.open('r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    match = _SHOWINFO_RE.search(line)
+                    if match:
+                        frame_times.append(max(0.0, float(match.group(1))))
+            if len(frame_times) != len(metrics):
+                raise RuntimeError(
+                    f'视频帧时间戳不完整：分析到 {len(metrics)} 帧，'
+                    f'得到 {len(frame_times)} 个时间戳。'
+                )
             if on_progress:
                 on_progress(0.60)
-            return metrics
+            return metrics, frame_times
         finally:
             finished.set()
             _stop_process(proc)
@@ -532,77 +571,52 @@ def scan_frames(video: Path, ffmpeg: str, log: Path, total: int | None,
                 proc.stdout.close()
 
 
-def detect_boundaries(metrics: list[FrameMetric], sensitivity: float = 0.75) -> list[int]:
-    """Fuse RGB, edge structure and luminance histograms with local baselines.
+def detect_boundaries(metrics: list[FrameMetric], change_coverage_threshold: float = 0.35,
+                      frame_times: list[float] | None = None) -> list[int]:
+    """Detect cuts using the share of pixels with a substantial RGB change.
 
-    Each candidate is the first frame AFTER a cut. Differences are relative to
-    its local motion, so smooth motion does not trigger on every frame.
-    No heuristic guarantees perfect recall for fades or matched cuts.
+    A pixel counts as changed when any RGB channel moves by at least
+    ``PIXEL_CHANGE_DELTA``. Candidates within 150 ms are represented by the
+    frame with the largest changed-pixel share.
     """
-    if not 0 <= sensitivity <= 1:
-        raise ValueError('灵敏度需要在 0～1 之间')
+    if not 0 <= change_coverage_threshold <= 1:
+        raise ValueError('变化像素占比门槛需要在 0～1 之间')
     n = len(metrics)
     if n <= 1:
         return [0] if n else []
-    values = np.array([[m.rgb, m.structure, m.histogram] for m in metrics], dtype=np.float32)
-    # At maximum sensitivity prefer recall; medium setting is less permissive.
-    mins = np.array([
-        0.003 + 0.047 * (1 - sensitivity) ** 2,
-        0.004 + 0.090 * (1 - sensitivity) ** 2,
-        0.012 + 0.230 * (1 - sensitivity) ** 2,
-    ], dtype=np.float32)
-    ratio_min = 1.20 + 2.50 * (1 - sensitivity)
-    candidates: list[tuple[int, float]] = []
-    for i in range(1, n):
-        cur = values[i]
-        if not bool(np.any(cur > mins)):
-            continue
-        vicinity = np.concatenate((values[max(1, i-14):max(1, i-1)],
-                                    values[min(n, i+2):min(n, i+15)]))
-        base = np.median(vicinity, axis=0) if len(vicinity) else np.zeros(3, dtype=np.float32)
-        ratio = cur / np.maximum(base, np.array([0.001, 0.002, 0.006]))
-        significant = (cur >= mins) & (ratio >= ratio_min)
-        # One highly exceptional signal or two moderately exceptional ones.
-        peak_strength = np.maximum(cur / mins, 0) * np.maximum(ratio / ratio_min, 0)
-        strong = bool(np.any(significant & (peak_strength > 1.15)))
-        multichannel = bool(np.count_nonzero((cur > mins * 0.8) & (ratio > ratio_min * 0.90)) >= 2)
-        # Force inclusion for unmistakably different adjacent frames.
-        obvious = bool(cur[0] > 0.19 and ratio[0] > 1.03)
-        if not (strong or multichannel or obvious):
-            continue
-        strength = float(np.max(np.minimum(peak_strength, 100.0)))
-        candidates.append((i, strength))
+    if frame_times is not None and len(frame_times) != n:
+        raise ValueError('帧时间戳数量必须与视频帧数量相同')
+    candidates = [i for i in range(1, n)
+                  if metrics[i].change_coverage >= change_coverage_threshold]
+    if not candidates:
+        return [0]
 
-    # Reject single-frame flashes: A -> bright B -> almost identical A.
+    candidate_set = set(candidates)
     rejected: set[int] = set()
-    candidate_set = {p for p, _ in candidates}
-    for i in candidate_set:
-        if i + 1 in candidate_set and i > 0 and i + 1 < n:
-            before = metrics[i-1].signature
-            after = metrics[i+1].signature
-            diff = float(np.abs(before.astype(np.int16) - after.astype(np.int16)).mean()) / 255
-            local = max(float(values[i, 0]), float(values[i+1, 0]), 0.01)
-            if diff < min(0.036, local * 0.23):
-                rejected.update((i, i + 1))
+    for index in candidates:
+        if index + 1 not in candidate_set or index == 0 or index + 1 >= n:
+            continue
+        before = metrics[index - 1].signature.astype(np.int16)
+        after = metrics[index + 1].signature.astype(np.int16)
+        if float(np.abs(before - after).mean()) / 255 < 0.036:
+            rejected.update((index, index + 1))
+    candidates = [index for index in candidates if index not in rejected]
+    if not candidates:
+        return [0]
 
-    # Avoid double registering immediately neighboring peaks unless they are
-    # distinct strong cuts (allows 2–3-frame shots).
-    chosen = [0]
-    strengths = {0: 0.0}
-    for idx, strength in candidates:
-        if idx in rejected:
-            continue
-        if idx - chosen[-1] == 1:
-            prev_idx = chosen[-1]
-            if strength > strengths.get(prev_idx, 0):
-                if prev_idx != 0:
-                    chosen.pop()
-                chosen.append(idx)
-                strengths[idx] = strength
-            continue
-        chosen.append(idx)
-        strengths[idx] = strength
-    return chosen
+    def time_at(index: int) -> float:
+        return frame_times[index] if frame_times is not None else float(index)
+
+    groups: list[list[int]] = []
+    for index in candidates:
+        if (groups and time_at(index) - time_at(groups[-1][-1])
+                < MIN_CUT_SEPARATION_SECONDS):
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+
+    return [0] + [max(group, key=lambda i: metrics[i].change_coverage)
+                   for group in groups]
 
 
 def choose_representatives(metrics: list[FrameMetric], cuts: list[int]) -> list[int]:
@@ -770,11 +784,11 @@ def deduplicate_exported_frames(
     return accepted
 
 
-def extract_scenes(video: str | Path, sensitivity: float = 0.75,
+def extract_scenes(video: str | Path, change_coverage_threshold: float = 0.35,
                    on_progress: Progress = None, cancel: threading.Event | None = None,
                    output_root: Path | str | None = None) -> ExtractionResult:
-    if not 0 <= sensitivity <= 1:
-        raise ValueError('灵敏度需要在 0～1 之间')
+    if not 0 <= change_coverage_threshold <= 1:
+        raise ValueError('变化像素占比门槛需要在 0～1 之间')
     video = Path(video).expanduser().resolve()
     if not video.is_file():
         raise FileNotFoundError(f'视频不存在：{video}')
@@ -789,10 +803,11 @@ def extract_scenes(video: str | Path, sensitivity: float = 0.75,
     duration, fps, total = probe_video(video)
     temporary = Path(tempfile.mkdtemp(prefix=f'.{video.stem}_scenecutter_', dir=root))
     try:
-        metrics = scan_frames(video, ffmpeg, temporary / 'scan.log', total, on_progress, cancel)
+        metrics, frame_times = scan_frames(
+            video, ffmpeg, temporary / 'scan.log', total, on_progress, cancel)
         if cancel and cancel.is_set():
             raise ExtractionCancelled('已停止')
-        boundaries = detect_boundaries(metrics, sensitivity)
+        boundaries = detect_boundaries(metrics, change_coverage_threshold, frame_times)
         reps = choose_representatives(metrics, boundaries)
         if len(reps) != len(boundaries):
             raise RuntimeError('镜头边界和代表帧数量不一致')
@@ -802,19 +817,21 @@ def extract_scenes(video: str | Path, sensitivity: float = 0.75,
             raise ExtractionCancelled('已停止')
         fps_guess = fps or (len(metrics) / duration if duration else 25.0)
         exported = deduplicate_exported_frames(exported, metrics, temporary, fps_guess)
-        cuts_by_rep = {rep: start / fps_guess for start, rep in zip(boundaries, reps)}
+        cuts_by_rep = {rep: frame_times[start] for start, rep in zip(boundaries, reps)}
         dest = unique_output_dir(video, root)
         shots = [Shot(seconds=t, path=dest / name, cut_seconds=cuts_by_rep[idx],
                       origin='auto', frame_index=idx) for idx, t, name in exported]
         if video_fingerprint(video) != fingerprint_start:
             raise RuntimeError('处理过程中源视频被修改，请在文件写入完成后重试。')
-        result = ExtractionResult(video, dest, shots, sensitivity=sensitivity,
+        result = ExtractionResult(video, dest, shots,
+                                  change_coverage_threshold=change_coverage_threshold,
                                   source_fingerprint=fingerprint_start)
         # Write manifest BEFORE atomic rename, so resumed jobs are never half-visible.
         staging = ExtractionResult(video, temporary,
                                    [Shot(s.seconds, temporary / s.path.name, s.cut_seconds,
                                          s.origin, s.frame_index) for s in shots],
-                                   sensitivity=sensitivity, source_fingerprint=fingerprint_start)
+                                   change_coverage_threshold=change_coverage_threshold,
+                                   source_fingerprint=fingerprint_start)
         save_manifest(staging)
         temporary.rename(dest)
         if on_progress:
@@ -836,13 +853,35 @@ def capture_manual_frame(result: ExtractionResult, seconds: float) -> Shot:
     output_dir = result.output_dir
     temp = output_dir / '.manual_capture.jpg'
     try:
-        proc = subprocess.run([
+        command = [
             ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error',
             '-ss', f'{seconds:.3f}', '-i', str(result.video),
             '-map', '0:v:0', '-frames:v', '1', '-q:v', '2', '-an', '-sn', '-dn',
             '-y', str(temp),
-        ], capture_output=True, text=True, timeout=120,
-           creationflags=_hidden_subprocess_flags())
+        ]
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=120,
+                                      creationflags=_hidden_subprocess_flags())
+
+        if proc.returncode != 0 or not temp.is_file() or not temp.stat().st_size:
+            # EOF is a valid player position but has no frame starting there.
+            duration, _, _ = probe_video(result.video)
+            ffprobe = find_program('ffprobe')
+            if ffprobe and duration is not None and seconds <= duration + 0.001:
+                probe = subprocess.run([
+                    ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_packets',
+                    '-show_entries', 'packet=pts_time:format=start_time', '-of', 'json',
+                    str(result.video),
+                ], capture_output=True, text=True, check=True, timeout=120,
+                   creationflags=_hidden_subprocess_flags())
+                info = json.loads(probe.stdout)
+                times = (float(packet['pts_time']) for packet in info['packets']
+                         if packet.get('pts_time') not in (None, 'N/A'))
+                last = max(times) - float(info['format'].get('start_time', 0))
+                if seconds >= last:
+                    seconds = max(0.0, last)
+                    command[command.index('-ss') + 1] = f'{max(0.0, seconds - 0.00001):.6f}'
+                    proc = subprocess.run(command, capture_output=True, text=True, timeout=120,
+                                      creationflags=_hidden_subprocess_flags())
         if proc.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
             raise RuntimeError('手动截图失败。请确认时间点位于视频时长内。\n' + proc.stderr[-500:])
         name = _safe_name(output_dir, timestamp_filename(seconds))
