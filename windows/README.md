@@ -22,10 +22,9 @@ winget install -e --id Gyan.FFmpeg
 
 1. `install_windows.cmd`：创建独立虚拟环境并安装固定依赖；
 2. `launch_windows.cmd`：调试运行并显示日志；
-3. `run_tests_windows.cmd`：测试（需 FFmpeg）；
-4. `build_windows.cmd`：生成 `dist\镜头切片\镜头切片.exe`。
+3. `run_tests_windows.cmd`：测试（需 FFmpeg）。
 
-生成的是 PyInstaller **目录版 exe**：复制 `dist\镜头切片` **整个文件夹**（包括 `_internal`），不要只复制 exe。FFmpeg 是另行安装的系统依赖，打包不会自动提供它。Windows 安装包尚未进行数字签名，SmartScreen 可能需要人工确认来源。
+**当前交付方式为源码安装。** 不需要 PyInstaller、EXE、ZIP 构建产物或 Release。更新时关闭程序，在原仓库执行 `git pull --ff-only`，重新运行安装脚本，然后启动；保留原有本地数据与历史 JPG。
 
 ## Windows 特殊处理
 
@@ -34,10 +33,10 @@ winget install -e --id Gyan.FFmpeg
 - FFmpeg/FFprobe 优先搜索手动配置的 `SCENECUTTER_FFMPEG_DIR`，其次是 exe 所在目录、`bin`、winget 常用目录以及 PATH。
 - 截图与探测子进程使用 Windows 隐藏控制台参数，不频繁弹出黑色命令行窗口。
 - 在 Windows `%LOCALAPPDATA%` 下保存任务配置及崩溃日志；简体中文 Windows 字体用于结果总览图。
-- `.exe` 启动、打开/退出稳定性、GPU 解码、文件拖放、4K 视频抽帧等仍需 **Windows 本地 Agent 实机验收**。
+- 源码启动、打开/退出稳定性、GPU 解码、文件拖放、4K 视频抽帧等仍需 **Windows 本地 Agent 实机验收**。
 
-## 自动化测试与构建
+## 自动化测试
 
-GitHub Actions 建议使用 `windows-latest` 跑测试并打包。注意：跨平台主机不能直接替代 Windows 构建。
+GitHub Actions 在 `windows-latest` 运行源码测试，不打包。真实 Windows 桌面仍须由本地 Agent 验收。
 
 参见 `WINDOWS_AGENT_HANDOFF.md`，里面包含实际交给 Windows Agent 的验收命令与具体用例。
