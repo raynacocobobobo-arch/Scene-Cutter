@@ -18,13 +18,15 @@ class AppIconTests(unittest.TestCase):
 
     def test_packaging_and_window_icon_are_configured(self):
         script = (ROOT / "build_macos.command").read_text(encoding="utf-8")
-        workflow = (ROOT / ".github/workflows/build-macos.yml").read_text(encoding="utf-8")
+        workflow = (ROOT.parent / ".github/workflows/build-macos.yml").read_text(encoding="utf-8")
         app = (ROOT / "app.py").read_text(encoding="utf-8")
         for txt in (script, workflow):
             self.assertIn("--osx-bundle-identifier com.scenecutter.app", txt)
             self.assertIn("bash generate_macos_icon.command", txt)
             self.assertIn("PlistBuddy", txt)
             self.assertIn("codesign --force --deep --sign -", txt)
+        self.assertIn("CFBundleShortVersionString 3.4.2", script)
+        self.assertIn("CFBundleVersion 3.4.2", script)
         self.assertIn('--icon "assets/app_icon.icns"', script)
         self.assertIn("--icon 'assets/app_icon.icns'", workflow)
         self.assertIn("app.setWindowIcon(QIcon(str(icon_path)))", app)

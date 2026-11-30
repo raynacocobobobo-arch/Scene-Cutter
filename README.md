@@ -1,13 +1,15 @@
-# 镜头切片 · Scene Cutter 3.4.1
+# 镜头切片 · Scene Cutter
 
-**同一版本的 macOS 与 Windows 双平台源码仓库。** 主程序使用 Python + PySide6 + FFmpeg，镜头识别及原分辨率 JPG 抽帧功能保持一致，无须 AI 模型。
+macOS 与 Windows 版本均使用 Python、PySide6 和 FFmpeg 在本机提取原分辨率 JPG。
 
 | 平台 | 版本定位 | 源码与安装说明 | 构建产物 |
 |---|---|---|---|
-| macOS | **3.4.1 正式定版**（已经 Mac 实机验证） | [mac/](mac/) · [Mac 使用说明](mac/README.md) | `镜头切片.app` |
+| macOS | **3.4.2**（变化像素占比门槛） | [mac/](mac/) · [Mac 使用说明](mac/README.md) | `镜头切片.app` |
 | Windows 10/11 x64 | **3.4.1 移植版，待本地 Agent 实机验收** | [windows/](windows/) · [Windows 使用说明](windows/README.md) | `镜头切片.exe`（目录版） |
 
 ## macOS
+
+[下载 Mac 3.4.2（Apple 芯片）](https://github.com/raynacocobobobo-arch/Scene-Cutter/releases/tag/mac-v3.4.2)。运行应用需要本机安装 FFmpeg。
 
 ```bash
 cd mac

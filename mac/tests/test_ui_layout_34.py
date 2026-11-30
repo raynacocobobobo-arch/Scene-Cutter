@@ -15,10 +15,10 @@ class Layout34Tests(unittest.TestCase):
         self.assertNotIn('PointingHandCursor', figure)
         self.assertNotIn('setToolTip(', figure)
 
-    def test_31_sensitivity_is_centered_above_video(self):
+    def test_31_change_threshold_is_centered_above_video(self):
         section = SRC.split('def _build_ui(self)', 1)[1].split('def _open_log(self)', 1)[0]
-        title = section.index("label('截图灵敏度', 'sensitivityTitle')")
-        self.assertIn('sensitivity_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)', section)
+        title = section.index("label('变化像素占比门槛', 'sensitivityTitle')")
+        self.assertIn('threshold_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)', section)
         self.assertIn('QLabel#sensitivityTitle { font-size: 23px;', SRC)
         slider = section.index('self.slider = QSlider(', title)
         video = section.index("stage.setObjectName('videoStage')", slider)

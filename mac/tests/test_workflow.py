@@ -17,7 +17,7 @@ from scene_engine import (
 class PersistenceWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.exports = self.root / 'All exports'
         self.exports.mkdir()
         self.video_a = self.root / 'A.mov'

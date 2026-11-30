@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-echo '镜头切片 第3.4版 · 安装环境'
+echo '镜头切片 第3.4.2版 · 安装环境'
 if ! command -v python3 >/dev/null 2>&1; then
   echo '未找到 Python 3。请安装 Python 3.10+（建议 3.11 或 3.12）。'
   exit 1

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""镜头切片 第3.4版 — 居中截图灵敏度与清晰的手动截图操作。"""
+"""镜头切片 第3.4.2版 — 按变化像素占比检测镜头。"""
 from __future__ import annotations
 
 import sys
@@ -216,11 +216,11 @@ class BatchWorker(QThread):
     failed_video = Signal(int, str)
     batch_done = Signal(bool)
 
-    def __init__(self, jobs: list[tuple[int, Path]], sensitivity: float,
+    def __init__(self, jobs: list[tuple[int, Path]], change_coverage_threshold: float,
                  output_root: Path | None):
         super().__init__()
         self.jobs = jobs
-        self.sensitivity = sensitivity
+        self.change_coverage_threshold = change_coverage_threshold
         self.output_root = output_root
         self.cancel_event = threading.Event()
 
@@ -236,7 +236,7 @@ class BatchWorker(QThread):
             self.started_video.emit(index)
             try:
                 result = extract_scenes(
-                    video, self.sensitivity,
+                    video, self.change_coverage_threshold,
                     on_progress=lambda value, idx=index: self.progress_video.emit(idx, value),
                     cancel=self.cancel_event, output_root=self.output_root,
                 )
@@ -252,10 +252,11 @@ class BatchWorker(QThread):
 class SceneCutterWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('镜头切片 第3.4版 — 视频截图')
+        self.setWindowTitle('镜头切片 第3.4.2版 — 视频截图')
         self.resize(1560, 930)
         self.setMinimumSize(1140, 730)
-        self.store = SessionStore()
+        session_file = os.environ.get('SCENECUTTER_SESSION_FILE')
+        self.store = SessionStore(Path(session_file) if session_file else None)
         self.files, self.states, self.results, settings = self.store.restored()
         self.history, self.history_order = self.store.restored_history(settings, self.results)
         self.results.update(self.history)
@@ -263,7 +264,9 @@ class SceneCutterWindow(QMainWindow):
         self.current_view_path: Path | None = None
         configured_root = settings.get('output_root')
         self.output_root: Path | None = Path(configured_root) if configured_root else None
-        self.sensitivity = max(0, min(100, int(settings.get('sensitivity', 75))))
+        self.legacy_sensitivity = max(0, min(100, int(settings.get('sensitivity', 75))))
+        self.change_coverage_threshold = max(
+            0, min(100, int(settings.get('change_coverage_threshold', 35))))
         self.worker: BatchWorker | None = None
         self.close_after_stop = False
         self.active_jobs: list[tuple[int, Path]] = []
@@ -302,7 +305,7 @@ class SceneCutterWindow(QMainWindow):
         top = QHBoxLayout()
         top.setSpacing(12)
         top.addWidget(label('镜头切片', 'title'))
-        top.addWidget(label('第3.4版', 'version'))
+        top.addWidget(label('第3.4.2版', 'version'))
         top.addSpacing(14)
         top.addWidget(label('视频截图 / 画面预览 / 手动补图', 'muted'))
         top.addStretch()
@@ -392,27 +395,27 @@ class SceneCutterWindow(QMainWindow):
         heading.addWidget(self.enlarge)
         cl.addLayout(heading)
 
-        # Sensitivity belongs immediately above the video stage. Use a
-        # prominent centered heading and center the entire slider control.
-        sensitivity_heading = label('截图灵敏度', 'sensitivityTitle')
-        sensitivity_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        cl.addWidget(sensitivity_heading)
-        sensitivity_row = QHBoxLayout()
-        sensitivity_row.setSpacing(13)
-        sensitivity_row.addStretch(1)
+        # The direct changed-pixel threshold sits above the video stage.
+        threshold_heading = label('变化像素占比门槛', 'sensitivityTitle')
+        threshold_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cl.addWidget(threshold_heading)
+        threshold_row = QHBoxLayout()
+        threshold_row.setSpacing(13)
+        threshold_row.addStretch(1)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 100)
-        self.slider.setValue(self.sensitivity)
+        self.slider.setValue(self.change_coverage_threshold)
         self.slider.setMinimumWidth(250)
         self.slider.setMaximumWidth(510)
-        self.slider.setToolTip('向右拖动，尽可能识别更多画面切换；过高可能增加重复截图')
-        self.slider.valueChanged.connect(self._sensitivity_changed)
-        sensitivity_row.addWidget(self.slider, 5)
-        self.sensitivity_value = label(f'{self.sensitivity}%', 'sensitivityValue')
-        self.sensitivity_value.setMinimumWidth(51)
-        sensitivity_row.addWidget(self.sensitivity_value)
-        sensitivity_row.addStretch(1)
-        cl.addLayout(sensitivity_row)
+        self.slider.setToolTip(
+            '变化像素达到满量程约 25% 才计入；占比低于此门槛时不抓取。建议先试 30%–40%。')
+        self.slider.valueChanged.connect(self._change_coverage_threshold_changed)
+        threshold_row.addWidget(self.slider, 5)
+        self.change_coverage_value = label(f'{self.change_coverage_threshold}%', 'sensitivityValue')
+        self.change_coverage_value.setMinimumWidth(51)
+        threshold_row.addWidget(self.change_coverage_value)
+        threshold_row.addStretch(1)
+        cl.addLayout(threshold_row)
 
         stage = QFrame()
         stage.setObjectName('videoStage')
@@ -597,7 +600,7 @@ class SceneCutterWindow(QMainWindow):
         bottom_line.setFixedHeight(1)
         root.addWidget(bottom_line)
         bottom = QHBoxLayout()
-        bottom.addWidget(label('镜头切片 · 第3.4版', 'dim'))
+        bottom.addWidget(label('镜头切片 · 第3.4.2版', 'dim'))
         bottom.addStretch()
         bottom.addWidget(label('所有截图本地保存 · 清理队列不会删除文件', 'dim'))
         root.addLayout(bottom)
@@ -668,9 +671,10 @@ class SceneCutterWindow(QMainWindow):
     def _save_session(self) -> None:
         try:
             self.store.save(self.files, self.states, self.results,
-                            self.output_root, self.slider.value(),
+                            self.output_root, self.legacy_sensitivity,
                             auto_clear_completed=self.auto_clear_completed,
-                            history=self.history, history_order=self.history_order)
+                            history=self.history, history_order=self.history_order,
+                            change_coverage_threshold=self.slider.value())
         except OSError as exc:
             self.status.setText(f'警告：保存任务记录失败：{exc}')
 
@@ -900,8 +904,8 @@ class SceneCutterWindow(QMainWindow):
         self._save_session()
         self._refresh_buttons()
 
-    def _sensitivity_changed(self, amount: int) -> None:
-        self.sensitivity_value.setText(f'{amount}%')
+    def _change_coverage_threshold_changed(self, amount: int) -> None:
+        self.change_coverage_value.setText(f'{amount}%')
         self._save_session()
 
     def _start_batch(self) -> None:
